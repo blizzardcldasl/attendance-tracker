@@ -17,6 +17,13 @@
  *
  * SECURITY: anyone who has the URL (and TOKEN, if set) can read/write this
  * sheet. Keep the URL private; set a TOKEN for a little extra safety.
+ *
+ * UPDATING: after pasting a newer version, use Deploy ▸ Manage deployments ▸
+ * edit (pencil) ▸ Version: New version ▸ Deploy. That keeps the same /exec URL.
+ *
+ * Writes are serialized with a script lock, so two devices saving at the same
+ * moment can't both append a row for the same date. Upsert also removes any
+ * duplicate rows for a date, and delete removes all of them.
  */
 
 const SHEET_NAME = 'Tracker';
@@ -27,7 +34,11 @@ function doPost(e) { return handle_(e); }
 
 function handle_(e) {
   const out = ContentService.createTextOutput().setMimeType(ContentService.MimeType.JSON);
+  var lock = LockService.getScriptLock();
+  var locked = false;
   try {
+    lock.waitLock(20000);   // throws if another request holds it for 20s
+    locked = true;
     var req = {};
     if (e && e.postData && e.postData.contents)      req = JSON.parse(e.postData.contents);
     else if (e && e.parameter && e.parameter.payload) req = JSON.parse(e.parameter.payload);
@@ -52,36 +63,50 @@ function handle_(e) {
     if (action === 'upsert') {
       var row = req.row;                          // [date, day, type, note, updated]
       if (!row || !row[0]) throw new Error('Missing row');
-      var rn = findDateRow_(sh, row[0]);
+      var rows = findDateRows_(sh, row[0]);
       var target;
-      if (rn > 0) { sh.getRange(rn, 1, 1, 5).setValues([row]); target = rn; }
-      else        { sh.appendRow(row);            target = sh.getLastRow(); }
+      if (rows.length) {
+        target = rows[0];
+        sh.getRange(target, 1, 1, 5).setValues([row]);
+        deleteRows_(sh, rows.slice(1));           // all below target: its index is unchanged
+      } else {
+        sh.appendRow(row);
+        target = sh.getLastRow();
+      }
       // Force the date cell to stay text ('YYYY-MM-DD') — avoids timezone roll.
       sh.getRange(target, 1).setNumberFormat('@').setValue(String(row[0]));
       return out.setContent(JSON.stringify({ ok: true }));
     }
 
     if (action === 'delete') {
-      var d = findDateRow_(sh, req.date);
-      if (d > 0) sh.deleteRow(d);
+      deleteRows_(sh, findDateRows_(sh, req.date));
       return out.setContent(JSON.stringify({ ok: true }));
     }
 
     throw new Error('Unknown action: ' + action);
   } catch (err) {
     return out.setContent(JSON.stringify({ ok: false, error: String((err && err.message) || err) }));
+  } finally {
+    if (locked) lock.releaseLock();
   }
 }
 
-function findDateRow_(sh, dateKey) {
+// Every row (1-based, ascending) whose column A matches dateKey.
+function findDateRows_(sh, dateKey) {
   var last = sh.getLastRow();
-  if (last < 2) return -1;
+  if (last < 2) return [];
   var col = sh.getRange(2, 1, last - 1, 1).getValues();   // skip header
   var target = normKey_(dateKey);
+  var out = [];
   for (var i = 0; i < col.length; i++) {
-    if (normKey_(col[i][0]) === target) return i + 2;
+    if (normKey_(col[i][0]) === target) out.push(i + 2);
   }
-  return -1;
+  return out;
+}
+
+// Delete bottom-up so earlier row numbers stay valid.
+function deleteRows_(sh, rows) {
+  for (var i = rows.length - 1; i >= 0; i--) sh.deleteRow(rows[i]);
 }
 
 function normKey_(v) {

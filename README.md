@@ -37,19 +37,23 @@ run; change anything later under **Settings (⚙)**.
   days you didn't promote get an amber ring + a one-click "Confirm all" banner.
 - **Live compliance math** — Confirmed Rate, Projected Rate, Eligible Days, Still Needed,
   progress bar with target marker.
-- **Flexible work-week** — pick which days count (e.g. a 4-day week).
+- **Flexible work-week** — pick which days count (e.g. a 4-day week), and whether the
+  calendar starts on Sunday or Monday.
+- **Synced settings** — in a Google Sheet mode, target, start date, work week, statuses and
+  holidays are shared by every device; the tab refreshes from the Sheet when you come back to it.
 - **Quarterly summary** — in-office compliance by quarter from your start date to now.
 - **Portability** — JSON export/import (full backup), and `.ics` calendar export.
 - **Holiday-aware** — region preset (US/UK/CA/AU/DE/FR/None) + your custom company days are
-  excluded from eligible weekdays and shown in violet.
+  excluded from eligible weekdays and shown in violet. Turn off a region holiday you don't
+  get for one date, or for every year.
 - **Mobile responsive**, accessible (WCAG AA contrast, keyboard-navigable, focus rings).
 
 ## How holidays work
 
 Holidays are computed **client-side** from your selected region preset (current and
 surrounding years, via a date algorithm — no lookup table to maintain) plus any **custom
-holidays** you add in Settings. There is no longer a separate `Holidays` sheet tab to
-manage; the Sheet (in either sync mode) only stores your attendance entries.
+holidays** you add in Settings. There is no separate `Holidays` sheet tab to manage; in a
+sync mode your holiday choices travel with the rest of the shared settings (see below).
 
 Adding a holiday on a weekday **reduces eligible weekdays by 1** and lowers "Still Needed"
 proportionally:
@@ -69,13 +73,20 @@ The Sheet's `Tracker` tab (created automatically):
 | D | Note | Free text | Optional |
 | E | Updated | `YYYY-MM-DD HH:MM:SS` | Audit trail |
 
-Settings (target, holidays, statuses, work-week, etc.) live in `localStorage` on each
-device, and travel via **Export/Import JSON**.
+One extra row with Date `#settings` (Type `settings`, JSON in Note) holds the **shared
+settings** — target %, start date, work week, statuses, region and turned-off/custom
+holidays — so every device scores days the same way. Don't edit or delete it by hand.
+The Sheet's copy wins when a device loads, except for edits a device made that never
+reached the Sheet (offline, or a failed save): those are pushed instead of reverted.
+Older builds kept holidays only, in a `#holidays` row; it is upgraded automatically.
 
-> **Per-device setup:** because settings are stored in `localStorage`, they are **not**
-> shared across devices or browsers. The *Sheet* is shared, but the config pointing at it
-> is not — so in a sync mode you must **enter the Web App URL (and token, if any) once on
-> each device/browser** you use. This is a one-time step per device, provided you keep a
+Your name, the calendar's week start and the connection details stay in `localStorage` on
+each device. Everything travels via **Export/Import JSON** (importing in a sync mode writes
+the backup's days into the Sheet).
+
+> **Per-device setup:** the *Sheet* is shared, but the config pointing at it is not — so in
+> a sync mode you must **enter the Web App URL (and token, if any) once on each
+> device/browser** you use. This is a one-time step per device, provided you keep a
 > stable `/exec` URL: when redeploying the Apps Script, use **Manage deployments ▸ edit the
 > existing deployment ▸ New version** (which keeps the same URL) rather than *New
 > deployment* (which mints a new URL and forces you to re-enter it everywhere).
@@ -96,8 +107,21 @@ device, and travel via **Export/Import JSON**.
   failure it reverts and the sync dot turns red.
 - Holiday engine: Easter via the Anonymous Gregorian algorithm; nth-/last-weekday helpers;
   per-country observed-day rules.
+- Google's sign-in script is loaded only in the OAuth mode; local and Apps Script users
+  never contact `accounts.google.com`.
+- The Apps Script serializes writes with a script lock and cleans up duplicate rows for a
+  date. After updating `Code.gs`, redeploy with **Manage deployments ▸ edit ▸ New version**.
 - Build stamp is in the "Log a Day" footer + console — confirm what's deployed.
 - Fonts: [Inter](https://rsms.me/inter/) + [Fraunces](https://fonts.google.com/specimen/Fraunces).
+
+## Tests
+
+The compliance math, holiday rules, settings sync and import are covered by tests that
+load `index.html`'s script in Node (no dependencies, no build):
+
+```bash
+node --test tests/*.test.mjs
+```
 
 ## Quick start
 

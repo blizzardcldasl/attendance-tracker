@@ -391,17 +391,16 @@ button{cursor:pointer;border:none;background:none;color:inherit;}
   </div>
 </div>
 
-<script src="https://accounts.google.com/gsi/client" async defer></script>
 <script>
 "use strict";
 
 // ===========================================================================
 // Hybrid Attendance Tracker — unified build.
 // One file, two storage backends (local-first or Google Sheets); all user
-// settings live in-app (no code editing). See enhancements/README.md.
+// settings live in-app (no code editing). See README.md and INSTRUCTIONS.md.
 // ===========================================================================
 
-const APP_BUILD = '2026-10-02-s1';
+const APP_BUILD = '2026-12-10-s1';
 const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
 const LS_SETTINGS = 'az-tracker-settings-v1';
 const LS_ENTRIES  = 'az-tracker-entries-v1';
@@ -416,6 +415,8 @@ const DEFAULTS = {
   workdays: [1,2,3,4,5],         // 0=Sun … 6=Sat
   customHolidays: [],            // [{date:'YYYY-MM-DD', name, type}]
   hiddenHolidays: [],            // ['YYYY-MM-DD'] region-preset holidays you don't get
+  hiddenHolidayNames: [],        // ['Columbus Day'] region holidays you never get (every year)
+  weekStart: 0,                  // calendar's first column: 0=Sun, 1=Mon (this device only)
   scriptUrl: '',                 // appsscript mode — deployed Web App URL
   scriptToken: '',               // appsscript mode — optional shared secret
   sheetId: '',                   // sheets mode (OAuth) only
@@ -468,10 +469,12 @@ function ensureDefaults(s){
   if (!Array.isArray(s.statuses) || !s.statuses.length) s.statuses = DEFAULT_STATUSES.map(x => ({...x}));
   return s;
 }
+// Random suffix: statuses now sync between devices, so two devices adding a
+// status offline must not both mint 'status1' with different meanings.
 function uniqueStatusKey(prefix, list){
   const used = new Set(list.map(s => s.key));
-  let i = 1, k;
-  do { k = prefix + i; i++; } while (used.has(k));
+  let k;
+  do { k = prefix + Math.random().toString(36).slice(2, 8); } while (used.has(k));
   return k;
 }
 function hexToRgba(hex, a){
@@ -624,12 +627,16 @@ function regionHolidays(yr, country){
   const fn = COUNTRY_RULES[(country || settings.country || 'US').toUpperCase()] || COUNTRY_RULES.NONE;
   return fn(yr).filter(h => h.key);
 }
+// 'Christmas Day (subst.)' → 'Christmas Day', so "every year" covers observed days too.
+const holidayBaseName = n => String(n || '').replace(/ \((obs\.|subst\.)\)$/, '');
 function buildHolidays(){
   const map = {};
   const hidden = new Set(settings.hiddenHolidays || []);
+  const hiddenNames = new Set(settings.hiddenHolidayNames || []);
   for (let yr = START.y - 1; yr <= CAL_END_Y + 1; yr++){
     for (const h of regionHolidays(yr)){
-      if (!hidden.has(h.key)) map[h.key] = {name: h.name, type: h.observed ? 'Observed' : 'Public'};
+      if (hidden.has(h.key) || hiddenNames.has(holidayBaseName(h.name))) continue;
+      map[h.key] = {name: h.name, type: h.observed ? 'Observed' : 'Public'};
     }
   }
   for (const h of (settings.customHolidays || [])){
@@ -715,10 +722,14 @@ function accumStats(acc, y, m){
     const type = entries[k]?.type;
     if (isExcl(type, k)){ acc.excl++; continue; }
     acc.elig++;
+    const isToday = y === t.y && m === t.m && d === t.d;
     const past = (y < t.y) || (y === t.y && m < t.m) || (y === t.y && m === t.m && d <= t.d);
     if (past){
       acc.pastElig++;
       if (isConf(type) && isOff(type)) acc.cOff++;
+      // Today's planned office day is still a commitment until confirmed —
+      // keep it in the projection instead of letting it vanish at midnight.
+      else if (isToday && isPlan(type) && isOff(type)) acc.pOff++;
     } else {
       acc.futureEl++;
       // A future day logged as confirmed office (e.g. via quick-cycle) is
@@ -747,7 +758,7 @@ function calcRange(y0,m0,y1,m1){
 }
 
 // =============================================================
-// STORAGE ADAPTERS — one interface, two implementations.
+// STORAGE ADAPTERS — one interface, three implementations (local, Apps Script, OAuth).
 //   init()        establish connection (local: instant; sheets: OAuth)
 //   loadEntries() populate `entries`
 //   writeRow(k,type,note,row?) -> newRow|null
@@ -780,7 +791,7 @@ const LocalStore = {
   },
   async writeRow(k, type, note){ entries[k] = {type, note}; this._persist(); return null; },
   async clearRow(k){ delete entries[k]; this._persist(); },
-  async writeHolidays(){},   // settings already live in this device's storage
+  async writeSettings(){},   // settings already live in this device's storage
 };
 
 const SheetsStore = {
@@ -794,15 +805,23 @@ const SheetsStore = {
       setSync('err','Setup needed');
       return;
     }
-    try {
-      google.accounts.oauth2.initTokenClient({
-        client_id: settings.clientId, scope: SCOPE, prompt: '',
-        callback: r => {
-          if (r.error){ setSync('err','Sign in needed'); showSignIn(); return; }
-          this.token = r.access_token; this.ready = true; hideBanner(); afterConnect();
-        }
-      }).requestAccessToken({prompt: ''});
-    } catch(e){ console.error(e); setSync('err','Auth unavailable'); render(); }
+    setSync('busy', 'Loading Google sign-in…');
+    loadGsi().then(() => {
+      try {
+        google.accounts.oauth2.initTokenClient({
+          client_id: settings.clientId, scope: SCOPE, prompt: '',
+          callback: r => {
+            if (r.error){ setSync('err','Sign in needed'); showSignIn(); return; }
+            this.token = r.access_token; this.ready = true; hideBanner(); afterConnect();
+          }
+        }).requestAccessToken({prompt: ''});
+      } catch(e){ console.error(e); setSync('err','Auth unavailable'); render(); }
+    }).catch(e => {
+      console.error(e);
+      showBanner('<strong>Couldn\'t load Google sign-in.</strong> Check your network or ad blocker, then reload — or switch to "Google Sheet" (no OAuth) in <strong>Settings</strong> (&#9881;).');
+      setSync('err', 'Sign-in unavailable');
+      render();
+    });
   },
   async _req(method, path, body){
     const r = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${settings.sheetId}${path}`, {
@@ -824,10 +843,14 @@ const SheetsStore = {
     const data = await this._req('GET',
       `/values/${enc(this.tab + '!A2:E')}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`);
     const next = {};
-    this.remoteHolidays = null; this.holRow = null;
+    this.remoteSettings = null; this.setRow = null;
     (data.values || []).forEach((row, i) => {
-      const hol = parseHolidayRow(row);
-      if (hol){ this.remoteHolidays = hol; this.holRow = i + 2; return; }
+      const sr = parseSettingsRow(row);
+      if (sr){
+        // Prefer '#settings'; a legacy '#holidays' row is reused in place.
+        if (!this.remoteSettings || !sr.legacy){ this.remoteSettings = sr; this.setRow = i + 2; }
+        return;
+      }
       const dateKey = normalizeDateCell(row[0]);
       const type = normalizeType(row[2]);
       if (!dateKey || !type) return;
@@ -854,11 +877,11 @@ const SheetsStore = {
   async clearRow(k, row){
     if (row){ await this._req('POST', `/values/${enc(this.tab + '!A' + row + ':E' + row)}:clear`, null); }
   },
-  async writeHolidays(payload){
-    this.holRow = await this._writeRaw(this.holRow,
-      [HOL_ROW_KEY, '', 'settings', JSON.stringify(payload), fullTimestamp()]);
-    this.remoteHolidays = payload;
+  async writeSettings(payload){
+    this.setRow = await this._writeRaw(this.setRow,
+      [SETTINGS_ROW_KEY, '', 'settings', JSON.stringify(payload), fullTimestamp()]);
   },
+  async dropLegacySettings(){},   // the legacy row was overwritten in place
   async _writeRaw(existingRow, values){
     if (existingRow){
       await this._req('PUT',
@@ -873,6 +896,24 @@ const SheetsStore = {
     return mr ? parseInt(mr[1], 10) : null;
   },
 };
+
+// Google's sign-in library is only needed for the OAuth mode, so it is loaded
+// on demand: local and Apps Script users never contact accounts.google.com.
+let gsiPromise = null;
+function loadGsi(){
+  if (window.google?.accounts?.oauth2) return Promise.resolve();
+  if (!gsiPromise){
+    gsiPromise = new Promise((resolve, reject) => {
+      const sc = document.createElement('script');
+      sc.src = 'https://accounts.google.com/gsi/client';
+      sc.async = true;
+      sc.onload = () => resolve();
+      sc.onerror = () => { gsiPromise = null; sc.remove(); reject(new Error('Could not load Google sign-in')); };
+      document.head.appendChild(sc);
+    });
+  }
+  return gsiPromise;
+}
 
 // Google Sheets via an Apps Script Web App — NO OAuth, no Google Cloud project.
 // The browser sends the whole request as a single GET query parameter to one
@@ -913,10 +954,10 @@ const AppsScriptStore = {
   async loadEntries(){
     const data = await this._call({action: 'load'});
     const next = {};
-    this.remoteHolidays = null;
+    this.remoteSettings = null;
     (data.values || []).forEach(row => {
-      const hol = parseHolidayRow(row);
-      if (hol){ this.remoteHolidays = hol; return; }
+      const sr = parseSettingsRow(row);
+      if (sr){ if (!this.remoteSettings || !sr.legacy) this.remoteSettings = sr; return; }
       const dateKey = normalizeDateCell(row[0]);   // 'Date' header → null, skipped
       const type = normalizeType(row[2]);
       if (!dateKey || !type) return;
@@ -933,105 +974,247 @@ const AppsScriptStore = {
   async clearRow(k){
     await this._call({action: 'delete', date: k});
   },
-  async writeHolidays(payload){
-    // Same upsert-by-key the date rows use; '#holidays' is its own key.
+  async writeSettings(payload){
+    // Same upsert-by-key the date rows use; '#settings' is its own key.
     await this._call({action: 'upsert',
-      row: [HOL_ROW_KEY, '', 'settings', JSON.stringify(payload), fullTimestamp()]});
-    this.remoteHolidays = payload;
+      row: [SETTINGS_ROW_KEY, '', 'settings', JSON.stringify(payload), fullTimestamp()]});
   },
+  async dropLegacySettings(){ await this._call({action: 'delete', date: LEGACY_HOL_ROW_KEY}); },
 };
 
 let Store = LocalStore;
+
+function refreshDerived(){
+  applySettings();
+  buildStatusIndex();
+  buildHolidays();
+  syncHeaderChrome();
+}
 
 async function setupStore(){
   Store = settings.storageMode === 'sheets' ? SheetsStore
         : settings.storageMode === 'appsscript' ? AppsScriptStore
         : LocalStore;
-  applySettings();
-  buildStatusIndex();
-  buildHolidays();
-  syncHeaderChrome();
+  refreshDerived();
   setSync('busy', 'Starting…');
   render();
   Store.init();
 }
 
 async function afterConnect(){
-  Store.remoteHolidays = undefined;   // set by a successful loadEntries()
+  Store.remoteSettings = undefined;   // set by a successful loadEntries()
+  // If a settings write lands while this load is in flight, the Sheet copy it
+  // returns is older than what this device just saved (see syncSettingsOnLoad).
+  Store.loadWriteSeq = settingsWriteSeq;
+  let loaded = false;
   try {
     await Store.loadEntries();
+    loaded = true;
+    lastLoadAt = Date.now();
     setSync('ok', Store.mode === 'local' ? 'Local ✓' : 'Synced ✓');
   } catch(e){
     console.error('[load]', e);
     setSync('err', 'Load failed');
   }
-  try { if (Store.remoteHolidays !== undefined) await syncHolidaysOnLoad(); }
-  catch(e){ console.warn('[holidays] sync failed', e); }
+  if (loaded){
+    try { await syncSettingsOnLoad(); }
+    catch(e){ console.warn('[settings] sync failed', e); setSync('err', 'Settings sync failed'); }
+    render();
+    try { await applyPendingImport(); }
+    catch(e){ console.error('[import]', e); setSync('err', 'Import failed'); }
+  }
   render();
 }
 
 // =============================================================
-// HOLIDAY SETTINGS SYNC — region, turned-off and custom holidays live in one
-// '#holidays' row of the Tracker tab (Type 'settings', JSON in Note), so every
-// device shares them. Uses the existing upsert-by-key, so no Apps Script
-// redeploy is needed; loadEntries() already skips non-date keys.
-// The Sheet wins once it has a row. A device's FIRST sync unions its local
-// turned-off/custom holidays in, so nothing set before this feature is lost.
+// SHARED SETTINGS SYNC — the settings that change the math (target, start
+// date, work week, statuses) plus holidays live in one '#settings' row of the
+// Tracker tab (Type 'settings', JSON in Note), so every device scores days the
+// same way. Uses the existing upsert-by-key, so no Apps Script redeploy is
+// needed; loadEntries() skips non-date keys. Older builds wrote holidays only,
+// to a '#holidays' row: it is read as a fallback and replaced.
+//
+// The Sheet wins on load, EXCEPT when this device has edits that never reached
+// it: those are pushed instead, so a failed or offline save is never silently
+// reverted. LS_SYNC_DIRTY holds the revision of the newest local edit; a write
+// clears it only if no newer edit arrived while it was in flight. Settings
+// writes run one at a time (settingsQueue), and a load that overlapped a
+// successful write keeps this device's settings instead of the older copy.
+// A device's first sync unions its local turned-off/custom holidays and its
+// own custom statuses in, so nothing set before syncing existed is lost.
 // =============================================================
-const HOL_ROW_KEY = '#holidays';
-const LS_HOL_SYNCED = 'az-tracker-holidays-synced-v1';
-function holidayPayload(s){
+const SETTINGS_ROW_KEY = '#settings';
+const LEGACY_HOL_ROW_KEY = '#holidays';
+const LS_HOL_SYNCED = 'az-tracker-holidays-synced-v1';   // first holiday sync done
+const LS_SET_SYNCED = 'az-tracker-settings-synced-v1';   // first full-settings sync done
+const LS_SYNC_DIRTY = 'az-tracker-settings-dirty-v1';    // revision of local edits not yet in the Sheet
+const LS_SYNC_REV = 'az-tracker-settings-rev-v1';        // last revision number handed out
+let pendingImport = null;    // backup entries to write once the Sheet is loaded
+let lastLoadAt = 0;
+let settingsQueue = Promise.resolve();   // serializes every settings write
+let settingsJobs = 0;                    // queued or running settings jobs
+let settingsWriteSeq = 0;                // successful settings writes this session
+
+function lsGet(k){ try { return localStorage.getItem(k); } catch(e){ return null; } }
+function lsSet(k, v){ try { localStorage.setItem(k, v); } catch(e){} }
+function lsDel(k){ try { localStorage.removeItem(k); } catch(e){} }
+// Record a new local edit; returns its revision id.
+function markSyncDirty(){
+  const n = (parseInt(lsGet(LS_SYNC_REV), 10) || 0) + 1;
+  const rev = 'r' + n;
+  lsSet(LS_SYNC_REV, String(n));
+  lsSet(LS_SYNC_DIRTY, rev);
+  return rev;
+}
+// Clear the flag only if `rev` is still the newest edit (null → nothing pending).
+function clearSyncDirtyIf(rev){
+  if (rev && lsGet(LS_SYNC_DIRTY) === rev) lsDel(LS_SYNC_DIRTY);
+}
+// Run fn after every earlier settings job has finished.
+function enqueueSettingsJob(fn){
+  settingsJobs++;
+  const job = settingsQueue.then(fn).finally(() => { settingsJobs--; });
+  settingsQueue = job.catch(() => {});
+  return job;
+}
+async function writeSettingsNow(payload){
+  await Store.writeSettings(payload);
+  settingsWriteSeq++;
+}
+
+// Normalized, order-stable view of the shared settings (safe to compare as JSON).
+function syncedPayload(s){
+  const statuses = (Array.isArray(s.statuses) && s.statuses.length ? s.statuses : DEFAULT_STATUSES)
+    .filter(x => x && x.key)
+    .map(x => {
+      const o = {key: String(x.key), label: String(x.label ?? ''), color: x.color || '#57534E',
+                 behavior: ['office','eligible','excluded'].includes(x.behavior) ? x.behavior : 'eligible'};
+      if (x.tag) o.tag = String(x.tag);
+      return o;
+    });
+  const wd = [...new Set((Array.isArray(s.workdays) ? s.workdays : DEFAULTS.workdays).map(Number))]
+    .filter(n => n >= 0 && n <= 6).sort((a,b) => a - b);
   return {
     country: s.country || 'US',
     hiddenHolidays: [...new Set(s.hiddenHolidays || [])].sort(),
-    customHolidays: (s.customHolidays || []).slice().sort((a,b) => a.date.localeCompare(b.date)),
+    hiddenHolidayNames: [...new Set(s.hiddenHolidayNames || [])].sort(),
+    customHolidays: (s.customHolidays || [])
+      .filter(h => h && /^\d{4}-\d{2}-\d{2}$/.test(h.date))
+      .map(h => ({date: h.date, name: h.name || 'Holiday', type: h.type || 'Company'}))
+      .sort((a,b) => a.date.localeCompare(b.date)),
+    statuses,
+    targetPct: clampPct(s.targetPct ?? DEFAULTS.targetPct),
+    startDate: /^\d{4}-\d{2}-\d{2}$/.test(s.startDate || '') ? s.startDate : DEFAULTS.startDate,
+    workdays: wd.length ? wd : DEFAULTS.workdays.slice(),
   };
 }
-function parseHolidayRow(row){
-  if (!row || String(row[0]).trim() !== HOL_ROW_KEY) return null;
+function parseSettingsRow(row){
+  const k = row ? String(row[0]).trim() : '';
+  if (k !== SETTINGS_ROW_KEY && k !== LEGACY_HOL_ROW_KEY) return null;
   try {
     const p = JSON.parse(row[3]);
-    if (p && typeof p === 'object') return holidayPayload(p);
-  } catch(e){ console.warn('[holidays] bad sheet row', e); }
+    if (p && typeof p === 'object' && !Array.isArray(p)) return {legacy: k === LEGACY_HOL_ROW_KEY, data: p};
+  } catch(e){ console.warn('[settings] bad sheet row', e); }
   return null;
 }
-async function syncHolidaysOnLoad(){
+function syncSettingsOnLoad(){
+  if (Store.mode === 'local' || !Store.ready) return Promise.resolve();
+  return enqueueSettingsJob(syncSettingsOnLoadNow);
+}
+async function syncSettingsOnLoadNow(){
   if (Store.mode === 'local' || !Store.ready) return;
-  const remote = Store.remoteHolidays || null;
-  const local = holidayPayload(settings);
-  let firstSync = true;
-  try { firstSync = !localStorage.getItem(LS_HOL_SYNCED); } catch(e){}
-  let next = remote;
-  if (!remote){
+  const dirtyRev = lsGet(LS_SYNC_DIRTY);
+  const dirty = !!dirtyRev;
+  // A settings write finished after this load began: the loaded copy is older
+  // than this device's settings. Keep ours; upload only if still unsent.
+  if (Store.loadWriteSeq !== settingsWriteSeq){
+    if (dirty){
+      await writeSettingsNow(syncedPayload(settings));
+      clearSyncDirtyIf(dirtyRev);
+    }
+    return;
+  }
+  const rs = Store.remoteSettings || null;
+  const local = syncedPayload(settings);
+  // A legacy row only has holiday fields; the rest come from this device.
+  const remote = rs ? syncedPayload({...local, ...rs.data}) : null;
+  let next;
+  if (!remote || dirty){
     next = local;
-  } else if (firstSync){
-    const custom = {};
-    local.customHolidays.forEach(h => { custom[h.date] = h; });
-    remote.customHolidays.forEach(h => { custom[h.date] = h; });   // sheet wins per date
-    next = holidayPayload({
-      country: remote.country,
-      hiddenHolidays: [...remote.hiddenHolidays, ...local.hiddenHolidays],
-      customHolidays: Object.values(custom),
-    });
+  } else {
+    next = {...remote};
+    if (!lsGet(LS_HOL_SYNCED)){
+      const custom = {};
+      local.customHolidays.forEach(h => { custom[h.date] = h; });
+      remote.customHolidays.forEach(h => { custom[h.date] = h; });   // sheet wins per date
+      next.hiddenHolidays = [...remote.hiddenHolidays, ...local.hiddenHolidays];
+      next.customHolidays = Object.values(custom);
+    }
+    if (!lsGet(LS_SET_SYNCED) && rs && !rs.legacy){
+      const have = new Set(remote.statuses.map(x => x.key));
+      next.statuses = [...remote.statuses, ...local.statuses.filter(x => !have.has(x.key))];
+    }
+    next = syncedPayload(next);
   }
   Object.assign(settings, next);
   saveSettings();
-  buildHolidays();
-  const isDefault = !next.hiddenHolidays.length && !next.customHolidays.length;
-  if (JSON.stringify(next) !== JSON.stringify(remote) && !(isDefault && !remote)){
-    await Store.writeHolidays(next);
+  refreshDerived();
+  if (!rs || rs.legacy || dirty || JSON.stringify(next) !== JSON.stringify(remote)){
+    await writeSettingsNow(next);
+    if (rs && rs.legacy){
+      try { await Store.dropLegacySettings(); } catch(e){ console.warn('[settings] legacy row cleanup failed', e); }
+    }
   }
-  try { localStorage.setItem(LS_HOL_SYNCED, new Date().toISOString()); } catch(e){}
+  clearSyncDirtyIf(dirtyRev);
+  lsSet(LS_HOL_SYNCED, new Date().toISOString());
+  lsSet(LS_SET_SYNCED, new Date().toISOString());
 }
-async function pushHolidays(){
-  if (Store.mode === 'local' || !Store.ready) return;
+function pushSettings(){
+  if (settings.storageMode === 'local') return Promise.resolve();
+  markSyncDirty();   // cleared only once the Sheet has this or a newer edit
+  if (Store.mode === 'local' || !Store.ready) return Promise.resolve();   // pushed on next connect
+  return enqueueSettingsJob(async () => {
+    // Read the newest edit when the job actually runs, so a queued save
+    // uploads everything made while earlier writes were in flight.
+    const rev = lsGet(LS_SYNC_DIRTY);
+    if (!rev) return;   // an earlier job already uploaded the newest edit
+    try {
+      setSync('busy', 'Saving settings…');
+      await writeSettingsNow(syncedPayload(settings));
+      clearSyncDirtyIf(rev);
+      if (!lsGet(LS_SYNC_DIRTY)) setSync('ok', 'Synced ✓');
+    } catch(e){
+      console.error('[settings] save failed', e);
+      setSync('err', 'Settings not synced — will retry');
+    }
+  });
+}
+// Write a restored backup's days into the Sheet (upsert; days already in the
+// Sheet that the backup doesn't have are kept).
+async function applyPendingImport(){
+  if (!pendingImport || Store.mode === 'local' || !Store.ready) return;
+  const items = Object.entries(pendingImport).sort(([a],[b]) => a.localeCompare(b));
+  pendingImport = null;
+  let done = 0, failed = 0;
+  setBusy(true);
   try {
-    setSync('busy', 'Saving holidays…');
-    await Store.writeHolidays(holidayPayload(settings));
-    setSync('ok', 'Synced ✓');
-  } catch(e){
-    console.error('[holidays] save failed', e);
-    setSync('err', 'Holiday sync failed');
+    for (const [k, v] of items){
+      const cur = entries[k];
+      if (!(cur && cur.type === v.type && (cur.note || '') === v.note)){
+        try {
+          const row = await Store.writeRow(k, v.type, v.note, cur?.row);
+          entries[k] = {type: v.type, note: v.note, row: row || cur?.row};
+        } catch(e){ console.error('[import]', k, e); failed++; }
+      }
+      done++;
+      setSync('busy', `Importing ${done}/${items.length}…`);
+    }
+  } finally { setBusy(false); }
+  if (failed){
+    setSync('err', `Import: ${failed} of ${items.length} failed`);
+    alert(`${failed} of ${items.length} imported days could not be written to your Sheet. Import the backup again to retry them.`);
+  } else {
+    setSync('ok', `Imported ${items.length} ✓`);
   }
 }
 
@@ -1141,7 +1324,7 @@ function offerUnholiday(k){
   saveSettings();
   buildHolidays();
   render();
-  pushHolidays();
+  pushSettings();
   return !isHol(k);
 }
 function quickCycle(k){
@@ -1268,7 +1451,9 @@ function render(){
 function renderWeekdayHeader(){
   const wd = g('calWdays');
   wd.innerHTML = '';
-  for (let i = 0; i < 7; i++){
+  const ws = settings.weekStart === 1 ? 1 : 0;
+  for (let c = 0; c < 7; c++){
+    const i = (c + ws) % 7;
     const el = mk('div', 'cal-wday');
     el.textContent = DAYS[i];
     if (!settings.workdays.includes(i)) el.style.opacity = '.4';
@@ -1280,9 +1465,10 @@ function renderCal(t, y, m, stale){
   const grid = g('calGrid');
   grid.innerHTML = '';
   const staleSet = new Set((stale || []).map(([k]) => k));
-  const first = new Date(y, m, 1).getDay();
+  const ws = settings.weekStart === 1 ? 1 : 0;
+  const lead = (new Date(y, m, 1).getDay() - ws + 7) % 7;
   const total = new Date(y, m+1, 0).getDate();
-  for (let i = 0; i < first; i++){ grid.appendChild(mk('div', 'cd x-e')); }
+  for (let i = 0; i < lead; i++){ grid.appendChild(mk('div', 'cd x-e')); }
   for (let d = 1; d <= total; d++){
     const k = key(y, m, d);
     const wknd = !isWorkday(y, m, d);
@@ -1502,17 +1688,20 @@ function openOnboarding(){
   paintCards();
 
   const start = () => {
-    settings = {
+    const picked = ensureDefaults({
       ...DEFAULTS,
       name: g('ob-name').value.trim(),
       country: g('ob-country').value,
       startDate: g('ob-start').value || DEFAULTS.startDate,
       targetPct: clampPct(g('ob-target').value),
       storageMode: chosenMode,
-    };
-    ensureDefaults(settings);
+      weekStart: ['US','CA'].includes(g('ob-country').value) ? 0 : 1,
+    });
+    // A Sheet mode isn't committed until the connect step is saved, so
+    // closing that step can't leave the app half-configured.
+    if (chosenMode !== 'local'){ openSettings(true, picked); return; }
+    settings = picked;
     saveSettings();
-    if (chosenMode !== 'local'){ openSettings(true); return; }
     hideModal();
     setupStore();
   };
@@ -1530,12 +1719,15 @@ function openOnboarding(){
 // =============================================================
 // SETTINGS PANEL
 // =============================================================
-function openSettings(fromOnboarding){
-  const draft = JSON.parse(JSON.stringify(settings));
+function openSettings(fromOnboarding, pending){
+  const prev = pending ? null : settings;   // null → first run, nothing saved yet
+  const draft = JSON.parse(JSON.stringify(pending || settings));
   g('modalTitle').textContent = fromOnboarding ? 'Connect your Google Sheet' : 'Settings';
   g('modalSub').textContent = fromOnboarding
     ? 'Deploy the one-file Apps Script (apps-script/Code.gs) as a Web App, then paste its URL below. No Google Cloud or OAuth needed.'
-    : 'Everything here is yours to change. Saved on this device.';
+    : (settings.storageMode !== 'local'
+        ? 'Target, start date, work week, statuses and holidays sync through your Sheet to every device. Name, display and connection settings stay on this device.'
+        : 'Everything here is yours to change. Saved on this device.');
   const body = g('modalBody');
   body.innerHTML = '';
 
@@ -1565,6 +1757,8 @@ function openSettings(fromOnboarding){
     wk.appendChild(b);
   });
   body.appendChild(wk);
+  body.appendChild(fldSelect('set-weekstart', 'Calendar week starts on',
+    [{value:'0', label:'Sunday'}, {value:'1', label:'Monday'}], String(draft.weekStart === 1 ? 1 : 0)));
 
   // --- Statuses (rename / recolor / add your own) ---
   body.appendChild(sectLabel('Statuses · rename, recolor, add your own'));
@@ -1590,7 +1784,16 @@ function openSettings(fromOnboarding){
       beh.onchange = () => { s.behavior = beh.value; };
       const rm = mk('button','cx'); rm.type='button'; rm.textContent='✕';
       if (BUILTIN_KEYS.has(s.key)){ rm.disabled = true; rm.style.opacity = '.25'; rm.title = 'Built-in (cannot remove)'; }
-      else { rm.title = 'Remove'; rm.onclick = () => { draft.statuses.splice(idx,1); drawStatuses(); }; }
+      else {
+        rm.title = 'Remove';
+        rm.onclick = () => {
+          const used = Object.values(entries).filter(e => baseT(e.type) === s.key).length;
+          if (used && !confirm(`"${s.label || s.key}" is used on ${used} logged day${used !== 1 ? 's' : ''}.\n\n` +
+            `If you remove it, those days stay logged but show as "${s.key}" and count as a regular ` +
+            `eligible (not office) day. Remove anyway?`)) return;
+          draft.statuses.splice(idx,1); drawStatuses();
+        };
+      }
       row.append(col, lab, beh, rm);
       stWrap.appendChild(row);
     });
@@ -1647,21 +1850,42 @@ function openSettings(fromOnboarding){
     const list = regionHolidays(Number(rhYearSel.value), country);
     if (!list.length){ rhChips.innerHTML = '<div class="chips-empty">No region holidays for this selection.</div>'; return; }
     const hidden = new Set(draft.hiddenHolidays || []);
+    const hiddenNames = new Set(draft.hiddenHolidayNames || []);
     list.forEach(h => {
-      const off = hidden.has(h.key);
+      const base = holidayBaseName(h.name);
+      const offAll = hiddenNames.has(base);
+      const off = offAll || hidden.has(h.key);
       const c = mk('div','chip'); if (off) c.style.opacity = '.5';
       const dd = mk('div','cd2'); dd.textContent = h.key;
-      const nn = mk('div','cn'); nn.textContent = h.name + (off ? ' — off' : '');
+      const nn = mk('div','cn'); nn.textContent = h.name + (offAll ? ' — off every year' : off ? ' — off' : '');
       if (off) nn.style.textDecoration = 'line-through';
+      const btns = [];
+      if (!offAll){
+        const every = mk('button','cx'); every.type='button';
+        every.textContent = 'every yr';
+        every.style.cssText = 'width:auto;padding:0 6px;font-size:10px;font-weight:700;white-space:nowrap;';
+        every.title = `Turn off ${base} in every year`;
+        every.onclick = () => {
+          draft.hiddenHolidayNames = [...hiddenNames, base];
+          drawRegion();
+        };
+        btns.push(every);
+      }
       const x = mk('button','cx'); x.type='button';
       x.textContent = off ? '↺' : '✕';
-      x.title = off ? 'Turn back on' : 'Turn off (not a day off for me)';
+      x.title = offAll ? `Turn ${base} back on (every year)` : off ? 'Turn back on' : 'Turn off this date only';
       x.onclick = () => {
-        draft.hiddenHolidays = off ? (draft.hiddenHolidays || []).filter(d => d !== h.key)
-                                   : [...(draft.hiddenHolidays || []), h.key];
+        if (offAll){
+          draft.hiddenHolidayNames = [...hiddenNames].filter(n => n !== base);
+          draft.hiddenHolidays = (draft.hiddenHolidays || []).filter(d => d !== h.key);
+        } else {
+          draft.hiddenHolidays = off ? (draft.hiddenHolidays || []).filter(d => d !== h.key)
+                                     : [...(draft.hiddenHolidays || []), h.key];
+        }
         drawRegion();
       };
-      c.append(dd, nn, x);
+      btns.push(x);
+      c.append(dd, nn, ...btns);
       rhChips.appendChild(c);
     });
   };
@@ -1735,23 +1959,34 @@ function openSettings(fromOnboarding){
     draft.targetPct = clampPct(g('set-target').value);
     draft.startDate = g('set-start').value || draft.startDate;
     draft.country = g('set-country').value;
+    draft.weekStart = g('set-weekstart').value === '1' ? 1 : 0;
     if (!draft.workdays.length){ alert('Pick at least one work day.'); return; }
     if (g('set-sheet')) draft.sheetId = g('set-sheet').value.trim();
     if (g('set-client')) draft.clientId = g('set-client').value.trim();
     if (g('set-scripturl')) draft.scriptUrl = g('set-scripturl').value.trim();
     if (g('set-scripttoken')) draft.scriptToken = g('set-scripttoken').value.trim();
-    const modeChanged = draft.storageMode !== settings.storageMode
-      || draft.sheetId !== settings.sheetId || draft.clientId !== settings.clientId
-      || draft.scriptUrl !== settings.scriptUrl || draft.scriptToken !== settings.scriptToken;
-    const holChanged = JSON.stringify(holidayPayload(draft)) !== JSON.stringify(holidayPayload(settings));
+    if (draft.storageMode === 'appsscript' && !draft.scriptUrl){
+      alert('Paste your Apps Script Web App URL, or choose "This device".'); return;
+    }
+    if (draft.storageMode === 'sheets' && (!draft.sheetId || !draft.clientId)){
+      alert('Enter both the Google Sheet ID and the OAuth Client ID, or choose "This device".'); return;
+    }
+    const modeChanged = !prev || draft.storageMode !== prev.storageMode
+      || draft.sheetId !== prev.sheetId || draft.clientId !== prev.clientId
+      || draft.scriptUrl !== prev.scriptUrl || draft.scriptToken !== prev.scriptToken;
+    const sharedChanged = !!prev && JSON.stringify(syncedPayload(draft)) !== JSON.stringify(syncedPayload(prev));
     settings = draft;
     saveSettings();
-    buildStatusIndex();
     hideModal();
-    if (modeChanged){ SheetsStore.ready = false; SheetsStore.token = null; AppsScriptStore.ready = false; setupStore(); }
-    else {
-      applySettings(); buildHolidays(); syncHeaderChrome(); render();
-      if (holChanged) pushHolidays();
+    if (modeChanged){
+      // Edits made in this same Save must survive the reconnect's
+      // "Sheet wins" load, so flag them for upload first.
+      if (sharedChanged && settings.storageMode !== 'local') markSyncDirty();
+      SheetsStore.ready = false; SheetsStore.token = null; AppsScriptStore.ready = false;
+      setupStore();
+    } else {
+      refreshDerived(); render();
+      if (sharedChanged) pushSettings();
     }
   };
   foot.append(cancel, save);
@@ -1781,18 +2016,33 @@ function importData(){
       try {
         const data = JSON.parse(reader.result);
         if (!data || typeof data !== 'object') throw new Error('Not a valid backup file.');
-        if (!confirm('Import will replace your current settings and entries on this device. Continue?')) return;
+        const toSheet = ((data.settings && data.settings.storageMode) || settings.storageMode) !== 'local';
+        if (!confirm(toSheet
+          ? 'Import will replace your settings and write the backup\'s days to your Google Sheet.\nDays already in the Sheet that aren\'t in the backup are kept. Continue?'
+          : 'Import will replace your current settings and entries on this device. Continue?')) return;
         if (data.settings) settings = ensureDefaults({...DEFAULTS, ...data.settings});
+        Object.assign(settings, syncedPayload(settings));   // sanitize target, work week, statuses…
         saveSettings();
         const imported = {};
         for (const [k,v] of Object.entries(data.entries || {})){
-          if (/^\d{4}-\d{2}-\d{2}$/.test(k) && v?.type) imported[k] = {type:v.type, note:v.note||''};
+          const type = normalizeType(v?.type);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(k) && type) imported[k] = {type, note: v.note ? String(v.note) : ''};
         }
-        entries = imported;
-        if (settings.storageMode === 'local'){ LocalStore._persist(); }
+        if (settings.storageMode === 'local'){
+          entries = imported;
+          LocalStore._persist();
+        } else {
+          // The Sheet is the source of truth in a sync mode: queue the days to
+          // be written after it loads, and let the backup's settings win.
+          pendingImport = imported;
+          markSyncDirty();
+        }
         hideModal();
+        SheetsStore.ready = false; SheetsStore.token = null; AppsScriptStore.ready = false;
         setupStore();
-        alert('Imported ✓');
+        alert(settings.storageMode === 'local'
+          ? 'Imported ✓'
+          : 'Settings imported ✓ — writing the backup\'s days to your Sheet now. Watch the sync status at the top.');
       } catch(e){ alert('Import failed: ' + e.message); }
     };
     reader.readAsText(file);
@@ -1954,7 +2204,7 @@ g('btnPrev').addEventListener('click', prevMonth);
 g('btnNext').addEventListener('click', nextMonth);
 g('logBtn').addEventListener('click', submitEntry);
 g('fDate').addEventListener('change', updateTypeFromDate);
-g('btnSettings').addEventListener('click', () => openSettings(false));
+g('btnSettings').addEventListener('click', () => { if (settings) openSettings(false); });
 g('btnRollup').addEventListener('click', () => { if (settings) openRollups(); });
 g('btnStaleConfirmAll').addEventListener('click', bulkConfirmStale);
 g('btnStaleScroll').addEventListener('click', () => {
@@ -1985,14 +2235,26 @@ function boot(){
   setupStore();
 }
 
-window.addEventListener('load', () => {
-  if (typeof google !== 'undefined' && google.accounts){ boot(); }
-  else {
-    const s = document.querySelector('script[src*="accounts.google.com"]');
-    if (s){ s.addEventListener('load', boot); s.addEventListener('error', boot); }
-    else boot();
-  }
+// When the tab comes back into view, pull the Sheet again so changes made on
+// another device show up without a manual reload. Skipped while a save is in
+// flight or a panel is open, and at most every 30 s.
+const REFRESH_MIN_MS = 30000;
+async function refreshFromSheet(){
+  if (!settings || busy || Store.mode === 'local' || !Store.ready) return;
+  if (settingsJobs > 0) return;   // let pending settings saves land first
+  if (g('modal').classList.contains('show')) return;
+  if (Date.now() - lastLoadAt < REFRESH_MIN_MS) return;
+  lastLoadAt = Date.now();
+  setBusy(true);
+  setSync('busy', 'Refreshing…');
+  try { await afterConnect(); }
+  finally { setBusy(false); }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshFromSheet();
 });
+
+boot();
 </script>
 </body>
 </html>

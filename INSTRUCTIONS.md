@@ -70,21 +70,26 @@ Full deploy + troubleshooting walkthrough: [`apps-script/SMOKE-TEST.md`](apps-sc
 ## 4. Settings (⚙)
 
 - **Profile & target** — name, target %, start date, holiday region.
-- **Work week** — pick which days count (e.g. switch to a 4-day week).
+- **Work week** — pick which days count (e.g. switch to a 4-day week), and whether the
+  calendar starts on Sunday or Monday (this device only).
 - **Statuses** — rename and recolor the built-ins, or **+ Add status**. Each status has a
   behavior that controls the math:
   - *Counts as in-office* — adds to your office % (e.g. a custom "Client Site")
   - *Eligible day (not office)* — like Remote
   - *Excluded from eligibility* — like PTO/Sick
   Built-ins can be edited but not removed; your own can be removed. Changes re-score
-  history immediately.
+  history immediately. Removing a status that's still on logged days asks first.
 - **Company / custom holidays** — add dates that should be excluded (your region's public
   holidays are already included automatically).
-- **Region holidays** — turn off any public holiday your employer doesn't give (✕ to turn
-  off, ↺ to restore). You can also just click a holiday on the calendar.
-- In a Google Sheet mode, holiday settings (region, turned-off and custom holidays) are
-  stored in a single `#holidays` row of the `Tracker` tab, so every device shares them.
-  Don't edit or delete that row by hand. No Apps Script redeploy is needed.
+- **Region holidays** — turn off any public holiday your employer doesn't give: ✕ turns
+  off that date only, **every yr** turns it off in every year, ↺ restores it. You can also
+  just click a holiday on the calendar (that date only).
+- In a Google Sheet mode, the settings that affect the math — target %, start date, work
+  week, statuses, region and turned-off/custom holidays — are stored in a single
+  `#settings` row of the `Tracker` tab, so every device shares them. Don't edit or delete
+  that row by hand. If a save doesn't reach the Sheet (offline, blocked network), this
+  device keeps your change and uploads it next time it connects. Name, week start and the
+  connection details stay per device.
 - **Where your data lives** — switch storage modes (see §2).
 - **Backup & portability** — Export/Import JSON, or Export **Calendar (.ics)**.
 
@@ -93,8 +98,12 @@ Full deploy + troubleshooting walkthrough: [`apps-script/SMOKE-TEST.md`](apps-sc
 ## 5. Other features
 
 - **Quarterly summary (☰)** — in-office compliance by quarter, from your start date to now.
-- **Export JSON** — a full backup (settings + entries). **Import JSON** restores it on any
-  device (replaces what's there).
+- **Export JSON** — a full backup (settings + entries). It includes your Web App URL and
+  token, so keep the file private. **Import JSON** restores it on any device: in "This
+  device" mode it replaces what's there; in a Google Sheet mode it writes the backup's days
+  into the Sheet (days already in the Sheet that aren't in the backup are kept).
+- **Auto-refresh** — in a Google Sheet mode, switching back to the tab reloads from the
+  Sheet (at most every 30 s), so changes from your other devices appear.
 - **Calendar (.ics)** — one all-day event per logged day; import into Google/Outlook/Apple
   Calendar.
 
@@ -109,4 +118,8 @@ Full deploy + troubleshooting walkthrough: [`apps-script/SMOKE-TEST.md`](apps-sc
   [`apps-script/SMOKE-TEST.md`](apps-script/SMOKE-TEST.md).
 - **"Not connected yet" when logging a day** — you're in a Sheet mode but haven't finished
   connecting; open Settings and re-check the URL/credentials, or switch to "This device".
+- **A day keeps coming back after you delete it?** The Sheet had duplicate rows for that
+  date. Paste the latest [`apps-script/Code.gs`](apps-script/Code.gs) and redeploy
+  (**Manage deployments ▸ edit ▸ New version**, which keeps the same URL): it now removes
+  every row for a date and prevents new duplicates.
 - **Which version am I on?** The build stamp is at the bottom of the "Log a Day" card.
